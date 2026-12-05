@@ -875,6 +875,7 @@ model FinancialReceivablePayment {
   reversedAmount Decimal                       @default(0) @map("reversed_amount") @db.Decimal(12, 2)
   paymentDate    DateTime                      @map("payment_date") @db.Date
   method         FinancialPaymentMethod
+  installments   Int                           @default(1)
   idempotencyKey String                        @unique @map("idempotency_key") @db.VarChar(100)
   createdById    Int                           @map("created_by_id")
   createdAt      DateTime                      @default(now()) @map("created_at") @db.DateTime(3)

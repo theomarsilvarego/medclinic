@@ -15,6 +15,8 @@ import {
   ClinicalDocumentStatus,
   ClinicalSignatureProvider,
   ClinicalSigningSessionStatus,
+  CashSessionStatus,
+  FinancialAccountType,
   FinancialPaymentMethod,
   InjectableType,
   Prisma,
@@ -528,6 +530,16 @@ const injectableRequestSchema = z.object({
     )
     .min(1, "Selecione pelo menos um injetável."),
 });
+const secretaryPaymentSchema = z.object({
+  amount: z.coerce.number().finite().gt(0).max(9_999_999_999),
+  accountId: z.coerce.number().int().positive(),
+  paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  method: z.nativeEnum(FinancialPaymentMethod),
+  installments: z.coerce.number().int().min(1).max(6).default(1),
+}).superRefine((payment, context) => {
+  if (payment.method !== FinancialPaymentMethod.CREDIT_CARD && payment.installments !== 1)
+    context.addIssue({ code: "custom", path: ["installments"], message: "O parcelamento é permitido somente no cartão de crédito." });
+});
 const secretaryBillingSchema = z.object({
   items: z
     .array(
@@ -537,9 +549,8 @@ const secretaryBillingSchema = z.object({
       }),
     )
     .min(1, "Selecione ao menos uma solicitação."),
-  paymentMethod: z.nativeEnum(FinancialPaymentMethod).optional(),
-  discountPercent: z.coerce.number().min(0).max(5).default(0),
-  installments: z.coerce.number().int().min(1).max(12).default(1),
+  discountPercent: z.coerce.number().refine((value) => value === 0 || value === 5, "O desconto permitido é 0% ou 5%.").default(0),
+  payments: z.array(secretaryPaymentSchema).max(30).default([]),
 });
 const crmTreatmentSchema = z.object({
   patientId: z.coerce.number().int().positive(),
@@ -4961,6 +4972,26 @@ app.get(
     );
   },
 );
+app.get(
+  "/api/secretary/dashboard/payment-accounts",
+  auth,
+  secretaryOnly,
+  async (_req, res) => {
+    const [accounts, sessions] = await Promise.all([
+      prisma.financialAccount.findMany({
+        where: { active: true },
+        select: { id: true, name: true, type: true },
+        orderBy: [{ type: "asc" }, { name: "asc" }],
+      }),
+      prisma.cashSession.findMany({
+        where: { status: CashSessionStatus.ABERTA },
+        select: { accountId: true },
+      }),
+    ]);
+    const openCashAccounts = new Set(sessions.map((session) => session.accountId));
+    res.json(accounts.filter((account) => account.type !== FinancialAccountType.CASH || openCashAccounts.has(account.id)));
+  },
+);
 app.post(
   "/api/secretary/dashboard/billing",
   auth,
@@ -4971,22 +5002,24 @@ app.post(
       return res
         .status(400)
         .json({ message: "Selecione ao menos uma solicitação." });
-    const paymentMethod = parsed.data.paymentMethod;
-    if (
-      parsed.data.discountPercent > 0 &&
-      paymentMethod !== FinancialPaymentMethod.PIX &&
-      paymentMethod !== FinancialPaymentMethod.CASH
-    )
+    const hasInvalidPaymentDate = parsed.data.payments.some(({ paymentDate }) => {
+      const date = new Date(`${paymentDate}T00:00:00.000Z`);
+      return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== paymentDate;
+    });
+    if (hasInvalidPaymentDate)
       return res.status(400).json({
-        message:
-          "O desconto de 5% está disponível somente para Pix ou dinheiro.",
+        message: "Informe uma data de pagamento válida para cada recebimento.",
       });
-    if (
-      parsed.data.installments > 1 &&
-      paymentMethod !== FinancialPaymentMethod.CREDIT_CARD
-    )
+    const paymentDetails = parsed.data.payments.map((payment) => ({
+      ...payment,
+      paymentDate: new Date(`${payment.paymentDate}T00:00:00.000Z`),
+    }));
+    if (parsed.data.discountPercent > 0 && (
+      paymentDetails.length !== 1 ||
+      (paymentDetails[0].method !== FinancialPaymentMethod.PIX && paymentDetails[0].method !== FinancialPaymentMethod.CASH)
+    ))
       return res.status(400).json({
-        message: "Parcelamento está disponível somente para cartão de crédito.",
+        message: "O desconto de 5% só pode ser aplicado em pagamento integral e único por Pix ou dinheiro.",
       });
     const billingSaleDate = new Date(`${clinicTodayDate()}T00:00:00.000Z`);
     try {
@@ -4994,9 +5027,8 @@ app.post(
         prisma,
         req.user!.id,
         parsed.data.items,
-        paymentMethod,
+        paymentDetails,
         parsed.data.discountPercent,
-        parsed.data.installments,
         billingSaleDate,
       );
       res.status(201).json({

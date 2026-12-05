@@ -12,7 +12,7 @@ import { API, money, request } from "../../lib/app";
 import type { Row } from "../../lib/app";
 import { submitAppointment } from "../../lib/appointments";
 import { AppointmentModal } from "../../components/appointments/AppointmentModal";
-import { BillingModal } from "./BillingModal";
+import { BillingModal, type PaymentAccount, type PaymentLine, type PaymentMethod } from "./BillingModal";
 import { BillingDetailsModal } from "./BillingDetailsModal";
 import { RequestDetailsModal } from "./RequestDetailsModal";
 import "./SecretaryDashboard.css";
@@ -52,7 +52,6 @@ type PatientSummary = {
   total: number;
   unpriced: number;
 };
-type PaymentMethod = "PIX" | "DEBIT_CARD" | "CREDIT_CARD" | "CASH";
 
 function dateLabel(value: string) {
   if (!value) return "—";
@@ -84,6 +83,16 @@ function schedulingStatusLabel(
 function localDate(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
+function newPaymentLine(amountCents: number, accountId: string, paymentDate: string): PaymentLine {
+  return {
+    id: `payment-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    method: "PIX",
+    amount: (amountCents / 100).toFixed(2),
+    paymentDate,
+    accountId,
+    installments: 1,
+  };
+}
 export function SecretaryDashboard() {
   const today = localDate(new Date());
   const [visits, setVisits] = useState<Visit[]>([]);
@@ -107,9 +116,9 @@ export function SecretaryDashboard() {
   const [appointmentSaving, setAppointmentSaving] = useState(false);
   const [scheduleSuccess, setScheduleSuccess] = useState("");
   const [billingItemKeys, setBillingItemKeys] = useState<string[]>([]);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("PIX");
+  const [paymentAccounts, setPaymentAccounts] = useState<PaymentAccount[]>([]);
+  const [paymentLines, setPaymentLines] = useState<PaymentLine[]>([]);
   const [discountEnabled, setDiscountEnabled] = useState(false);
-  const [installments, setInstallments] = useState(1);
 
   async function load() {
     setLoading(true);
@@ -301,14 +310,34 @@ export function SecretaryDashboard() {
       Number.isFinite(Number(item.amount)) &&
       Number(item.amount) > 0,
   );
-  const billingSubtotal = billableItems.reduce(
-    (sum, item) => sum + Number(item.amount),
+  const billingSubtotalCents = billableItems.reduce(
+    (sum, item) => sum + Math.round(Number(item.amount) * 100),
     0,
   );
-  const discountAllowed = paymentMethod === "PIX" || paymentMethod === "CASH";
-  const billingDiscount =
-    discountEnabled && discountAllowed ? billingSubtotal * 0.05 : 0;
-  const billingTotal = billingSubtotal - billingDiscount;
+  const billingSubtotal = billingSubtotalCents / 100;
+  const singlePayment = paymentLines.length === 1 ? paymentLines[0] : null;
+  const discountMethodAllowed = singlePayment?.method === "PIX" || singlePayment?.method === "CASH";
+  const candidateDiscountCents = Math.round(billingSubtotalCents * 0.05);
+  const paymentMatchesDiscountedTotal = Boolean(singlePayment && Math.round(Number(singlePayment.amount) * 100) === billingSubtotalCents - candidateDiscountCents);
+  const billingDiscountCents = discountEnabled && discountMethodAllowed && paymentMatchesDiscountedTotal ? candidateDiscountCents : 0;
+  const billingDiscount = billingDiscountCents / 100;
+  const billingTotalCents = billingSubtotalCents - billingDiscountCents;
+  const billingTotal = billingTotalCents / 100;
+  const paymentsTotalCents = paymentLines.reduce((sum, line) => {
+    const amount = Number(line.amount);
+    return sum + (Number.isFinite(amount) ? Math.round(amount * 100) : 0);
+  }, 0);
+  const paymentsTotal = paymentsTotalCents / 100;
+  const paymentsOverTotal = paymentsTotalCents > billingTotalCents;
+  const paymentLinesValid = paymentLines.every((line) => {
+    const amountCents = Math.round(Number(line.amount) * 100);
+    return Number.isInteger(amountCents) && amountCents > 0 && Boolean(line.paymentDate) && Number(line.accountId) > 0;
+  });
+  const discountEligible = Boolean(
+    singlePayment &&
+    discountMethodAllowed &&
+    Math.round(Number(singlePayment.amount) * 100) === billingTotalCents,
+  );
   function requestKey(item: RequestItem) {
     return `${item.kind}:${item.id}`;
   }
@@ -321,16 +350,100 @@ export function SecretaryDashboard() {
         : [...current, key],
     );
   }
-  function openBillingModal() {
+  async function openBillingModal() {
     if (!selectedItems.length) return;
+    const selectedVisitIds = visits
+      .filter((visit) => visit.requests.some((item) => selectedRequests.includes(requestKey(item)) && item.billingStatus === "A_FATURAR"))
+      .map((visit) => visit.id);
+    if (new Set(selectedVisitIds).size !== 1) {
+      setError("Para vincular corretamente pagamentos e caixa, fature solicitações de um único atendimento por vez.");
+      return;
+    }
+    setError("");
     setBillingItemKeys(selectedItems.map(requestKey));
-    setPaymentMethod("PIX");
     setDiscountEnabled(false);
-    setInstallments(1);
+    setPaymentAccounts([]);
+    const initialAmountCents = selectedItems.reduce((sum, item) => {
+      const amount = Number(item.amount);
+      return item.amount !== null && Number.isFinite(amount) && amount > 0 ? sum + Math.round(amount * 100) : sum;
+    }, 0);
+    setPaymentLines([newPaymentLine(initialAmountCents, "", localDate(new Date()))]);
     setBillingModalOpen(true);
+    try {
+      const accounts: PaymentAccount[] = await request("/secretary/dashboard/payment-accounts");
+      setPaymentAccounts(accounts || []);
+      setPaymentLines((current) => current.map((line, index) => index === 0 && !line.accountId ? { ...line, accountId: String(accounts?.[0]?.id || "") } : line));
+    } catch (cause: any) {
+      setError(cause.message || "Não foi possível carregar as contas financeiras para recebimento.");
+    }
   }
+
+  function updatePaymentLine(id: string, patch: Partial<PaymentLine>) {
+    const currentLine = paymentLines.find((line) => line.id === id);
+    if (!currentLine) return;
+    const nextMethod = patch.method || currentLine.method;
+    const methodRemovesDiscount = nextMethod !== "PIX" && nextMethod !== "CASH";
+    const currentLineIsFull = Math.round(Number(currentLine.amount) * 100) === billingTotalCents;
+    const changedAmountIsFull = patch.amount === undefined || Math.round(Number(patch.amount) * 100) === billingTotalCents;
+    const shouldDisableDiscount = discountEnabled && (paymentLines.length !== 1 || methodRemovesDiscount || !changedAmountIsFull);
+    if (shouldDisableDiscount) {
+      setDiscountEnabled(false);
+      const restoreGrossAmount = methodRemovesDiscount && currentLineIsFull;
+      setPaymentLines((current) => current.map((line) => line.id === id
+        ? { ...line, ...patch, ...(restoreGrossAmount ? { amount: billingSubtotal.toFixed(2) } : {}) }
+        : line));
+      return;
+    }
+    setPaymentLines((current) => current.map((line) => line.id === id ? { ...line, ...patch } : line));
+  }
+
+  function addPaymentLine() {
+    if (discountEnabled) {
+      const currentLine = paymentLines[0];
+      const restoreGrossAmount = currentLine && Math.round(Number(currentLine.amount) * 100) === billingTotalCents;
+      setPaymentLines((current) => [
+        ...current.map((line, index) => index === 0 && restoreGrossAmount ? { ...line, amount: billingSubtotal.toFixed(2) } : line),
+        newPaymentLine(0, String(paymentAccounts[0]?.id || ""), localDate(new Date())),
+      ]);
+      setDiscountEnabled(false);
+      return;
+    }
+    setPaymentLines((current) => current.length >= 30 ? current : [...current, newPaymentLine(0, String(paymentAccounts[0]?.id || ""), localDate(new Date()))]);
+  }
+
+  function removePaymentLine(id: string) {
+    setPaymentLines((current) => current.filter((line) => line.id !== id));
+    if (discountEnabled) setDiscountEnabled(false);
+  }
+
+  function toggleDiscount(enabled: boolean) {
+    if (enabled) {
+      const line = paymentLines.length === 1 ? paymentLines[0] : null;
+      if (!line || (line.method !== "PIX" && line.method !== "CASH") || Math.round(Number(line.amount) * 100) !== billingSubtotalCents) return;
+      setDiscountEnabled(true);
+      setPaymentLines((current) => current.map((item) => item.id === line.id ? { ...item, amount: ((billingSubtotalCents - Math.round(billingSubtotalCents * 0.05)) / 100).toFixed(2) } : item));
+      return;
+    }
+    const line = paymentLines.length === 1 ? paymentLines[0] : null;
+    const restoreGrossAmount = line && Math.round(Number(line.amount) * 100) === billingTotalCents;
+    setDiscountEnabled(false);
+    if (restoreGrossAmount) setPaymentLines((current) => current.map((item) => item.id === line!.id ? { ...item, amount: billingSubtotal.toFixed(2) } : item));
+  }
+
   async function confirmBilling() {
     if (!billableItems.length) return;
+    if (!paymentLinesValid) {
+      setError("Preencha valor, data e conta financeira para cada recebimento.");
+      return;
+    }
+    if (paymentsOverTotal) {
+      setError("A soma dos pagamentos não pode exceder o total da venda.");
+      return;
+    }
+    if (discountEnabled && (!discountEligible || paymentLines.length !== 1 || paymentsTotalCents !== billingTotalCents)) {
+      setError("O desconto de 5% exige pagamento integral em uma única linha via Pix ou dinheiro.");
+      return;
+    }
     setBillingSelected(true);
     setError("");
     try {
@@ -338,9 +451,14 @@ export function SecretaryDashboard() {
         method: "POST",
         body: JSON.stringify({
           items: billableItems.map(({ kind, id }) => ({ kind, id })),
-          paymentMethod,
+          payments: paymentLines.map((line) => ({
+            amount: Math.round(Number(line.amount) * 100) / 100,
+            accountId: Number(line.accountId),
+            paymentDate: line.paymentDate,
+            method: line.method,
+            installments: line.method === "CREDIT_CARD" ? line.installments : 1,
+          })),
           discountPercent: billingDiscount ? 5 : 0,
-          installments: paymentMethod === "CREDIT_CARD" ? installments : 1,
         }),
       });
       const billedKeys = new Set(billableItems.map(requestKey));
@@ -648,17 +766,21 @@ export function SecretaryDashboard() {
           setBillingItemKeys={setBillingItemKeys}
           billingSelected={billingSelected}
           setError={setError}
-          paymentMethod={paymentMethod}
-          setPaymentMethod={setPaymentMethod}
-          discountAllowed={discountAllowed}
+          paymentLines={paymentLines}
+          paymentAccounts={paymentAccounts}
+          updatePaymentLine={updatePaymentLine}
+          addPaymentLine={addPaymentLine}
+          removePaymentLine={removePaymentLine}
           discountEnabled={discountEnabled}
-          setDiscountEnabled={setDiscountEnabled}
-          installments={installments}
-          setInstallments={setInstallments}
+          toggleDiscount={toggleDiscount}
+          discountEligible={discountEligible}
           billableItems={billableItems}
           billingSubtotal={billingSubtotal}
           billingDiscount={billingDiscount}
           billingTotal={billingTotal}
+          paymentsTotal={paymentsTotal}
+          paymentsOverTotal={paymentsOverTotal}
+          paymentLinesValid={paymentLinesValid}
           confirmBilling={confirmBilling}
           close={() => setBillingModalOpen(false)}
         />

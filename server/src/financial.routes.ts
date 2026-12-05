@@ -48,6 +48,12 @@ const paymentSchema = z.object({
   installmentId: z.coerce.number().int().positive().optional(),
   idempotencyKey: z.string().trim().min(8).max(100).optional(),
 });
+const receivablePaymentSchema = paymentSchema.extend({
+  installments: z.coerce.number().int().min(1).max(6).default(1),
+}).superRefine((payment, context) => {
+  if (payment.method !== FinancialPaymentMethod.CREDIT_CARD && payment.installments !== 1)
+    context.addIssue({ code: "custom", path: ["installments"], message: "O parcelamento é permitido somente no cartão de crédito." });
+});
 const reversalSchema = z.object({
   paymentId: z.coerce.number().int().positive(),
   amount: positiveMoney,
@@ -125,6 +131,21 @@ async function requireOpenCashSession(tx: Prisma.TransactionClient, accountId: n
     if (!session) throw Object.assign(new Error("Abra o caixa físico antes de registrar esta movimentação."), { status: 409 });
   }
   return account;
+}
+
+async function patientPaidTotals(prisma: PrismaClient, patientIds: number[]) {
+  const ids = [...new Set(patientIds.filter((id) => Number.isInteger(id) && id > 0))];
+  const totals = new Map<number, number>();
+  if (!ids.length) return totals;
+  const sales = await prisma.financialSale.findMany({
+    where: { patientId: { in: ids }, status: { not: FinancialStatus.CANCELED } },
+    select: { patientId: true, receivable: { select: { paidAmount: true, status: true } } },
+  });
+  for (const sale of sales) {
+    if (!sale.receivable || sale.receivable.status === FinancialStatus.CANCELED) continue;
+    totals.set(sale.patientId, (totals.get(sale.patientId) || 0) + Number(sale.receivable.paidAmount));
+  }
+  return totals;
 }
 
 async function assertSufficientCash(tx: Prisma.TransactionClient, account: { id: number; type: FinancialAccountType; openingBalance: Prisma.Decimal }, amountCents: number) {
@@ -205,7 +226,9 @@ export function createFinancialRouter(prisma: PrismaClient) {
       ...(from || to ? { saleDate: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } } : {}),
       ...(typeof req.query.status === "string" && Object.values(FinancialStatus).includes(req.query.status as FinancialStatus) ? { status: req.query.status as FinancialStatus } : {}),
     };
-    res.json(await prisma.financialSale.findMany({ where, include: { patient: { select: { id: true, fullName: true } }, professional: { select: { id: true, fullName: true } }, items: true, receivable: { select: { id: true, totalAmount: true, paidAmount: true, status: true } } }, orderBy: [{ saleDate: "desc" }, { id: "desc" }], take: 500 }));
+    const sales = await prisma.financialSale.findMany({ where, include: { patient: { select: { id: true, fullName: true } }, professional: { select: { id: true, fullName: true } }, items: true, receivable: { include: { payments: { include: { account: { select: { id: true, name: true } } }, orderBy: [{ paymentDate: "asc" }, { id: "asc" }] } } } }, orderBy: [{ saleDate: "desc" }, { id: "desc" }], take: 500 });
+    const totals = await patientPaidTotals(prisma, sales.map((sale) => sale.patientId));
+    res.json(sales.map((sale) => ({ ...sale, patientPaidTotal: totals.get(sale.patientId) || 0 })));
   }));
 
   router.post("/sales", asyncRoute(async (req, res) => {
@@ -255,7 +278,9 @@ export function createFinancialRouter(prisma: PrismaClient) {
   }));
 
   router.get("/receivables", asyncRoute(async (_req, res) => {
-    res.json(await prisma.financialReceivable.findMany({ include: { sale: { include: { patient: { select: { id: true, fullName: true } }, professional: { select: { fullName: true } }, items: true } }, installments: { orderBy: { number: "asc" } }, payments: { include: { account: { select: { name: true } }, movement: true }, orderBy: { createdAt: "desc" } } }, orderBy: [{ dueDate: "asc" }, { id: "desc" }], take: 500 }));
+    const receivables = await prisma.financialReceivable.findMany({ include: { sale: { include: { patient: { select: { id: true, fullName: true } }, professional: { select: { fullName: true } }, items: true } }, installments: { orderBy: { number: "asc" } }, payments: { include: { account: { select: { name: true } }, movement: true }, orderBy: [{ paymentDate: "asc" }, { id: "asc" }] } }, orderBy: [{ dueDate: "asc" }, { id: "desc" }], take: 500 });
+    const totals = await patientPaidTotals(prisma, receivables.map((row) => row.sale.patientId));
+    res.json(receivables.map((row) => ({ ...row, patientPaidTotal: totals.get(row.sale.patientId) || 0 })));
   }));
 
   router.get("/payables", asyncRoute(async (_req, res) => {
@@ -277,7 +302,7 @@ export function createFinancialRouter(prisma: PrismaClient) {
   router.post("/receivables/:id/payments", asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: "Conta a receber inválida." });
-    const parsed = paymentSchema.safeParse(req.body);
+    const parsed = receivablePaymentSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Informe valor, conta, data e forma de pagamento válidos." });
     const paymentDate = validatedDate(parsed.data.paymentDate);
     if (!paymentDate) return res.status(400).json({ message: "Informe uma data de pagamento válida." });
@@ -298,7 +323,7 @@ export function createFinancialRouter(prisma: PrismaClient) {
         }
         const created = await tx.financialReceivablePayment.create({ data: {
           receivableId: id, installmentId: installment?.id, accountId: account.id, amount: decimal(amountCents), paymentDate,
-          method: parsed.data.method, idempotencyKey: key, createdById: (req as AuthRequest).user!.id,
+          method: parsed.data.method, installments: parsed.data.installments, idempotencyKey: key, createdById: (req as AuthRequest).user!.id,
         } });
         await tx.financialMovement.create({ data: {
           accountId: account.id, type: FinancialMovementType.ENTRADA, amount: decimal(amountCents), movementDate: paymentDate,
@@ -482,7 +507,31 @@ export function createFinancialRouter(prisma: PrismaClient) {
 
   router.get("/movements", asyncRoute(async (req, res) => {
     const accountId = Number(req.query.accountId);
-    res.json(await prisma.financialMovement.findMany({ where: Number.isInteger(accountId) && accountId > 0 ? { accountId } : {}, include: { account: { select: { id: true, name: true, type: true } } }, orderBy: [{ movementDate: "desc" }, { id: "desc" }], take: 1000 }));
+    const movements = await prisma.financialMovement.findMany({
+      where: Number.isInteger(accountId) && accountId > 0 ? { accountId } : {},
+      include: {
+        account: { select: { id: true, name: true, type: true } },
+        receivablePayment: {
+          include: {
+            receivable: {
+              include: {
+                sale: {
+                  include: { patient: { select: { id: true, fullName: true } } },
+                },
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ movementDate: "desc" }, { id: "desc" }],
+      take: 1000,
+    });
+    const patientIds = movements.flatMap((movement) => movement.receivablePayment ? [movement.receivablePayment.receivable.sale.patientId] : []);
+    const totals = await patientPaidTotals(prisma, patientIds);
+    res.json(movements.map((movement) => {
+      const sale = movement.receivablePayment?.receivable.sale;
+      return { ...movement, patientName: sale?.patient.fullName || null, patientPaidTotal: sale ? totals.get(sale.patientId) || 0 : null };
+    }));
   }));
 
   router.post("/movements", asyncRoute(async (req, res) => {
@@ -580,14 +629,14 @@ export function createFinancialRouter(prisma: PrismaClient) {
 
 type BillingKind = "EXAME" | "ULTRASSOM" | "INJETAVEL" | "PROCEDIMENTO" | "CONSULTA";
 type BillingSelection = { kind: BillingKind; id: number };
+type BillingPayment = { amount: number; accountId: number; paymentDate: Date; method: FinancialPaymentMethod; installments: number };
 
 export async function createSalesFromRequests(
   prisma: PrismaClient,
   userId: number,
   selections: BillingSelection[],
-  paymentMethod: FinancialPaymentMethod | undefined,
+  paymentDetails: BillingPayment[],
   discountPercent: number,
-  installments: number,
   saleDate: Date,
 ) {
   const grouped = new Map<BillingKind, number[]>();
@@ -660,12 +709,19 @@ export async function createSalesFromRequests(
       group.push(line);
       byAppointment.set(line.appointment.id, group);
     }
+    if (paymentDetails.length && byAppointment.size !== 1)
+      throw Object.assign(new Error("Para registrar pagamentos, selecione solicitações de um único atendimento por vez."), { status: 400 });
     const createdSales = [];
     for (const [appointmentId, saleLines] of byAppointment) {
       const appointment = saleLines[0].appointment;
       const grossCents = saleLines.reduce((sum, line) => sum + line.amountCents, 0);
       const discountCents = Math.round(grossCents * discountPercent / 100);
       const totalCents = grossCents - discountCents;
+      const requestedPaidCents = paymentDetails.reduce((sum, payment) => sum + toCents(payment.amount), 0);
+      if (requestedPaidCents > totalCents)
+        throw Object.assign(new Error("A soma dos pagamentos excede o total da venda."), { status: 400 });
+      if (discountPercent > 0 && (paymentDetails.length !== 1 || (paymentDetails[0]?.method !== FinancialPaymentMethod.PIX && paymentDetails[0]?.method !== FinancialPaymentMethod.CASH) || requestedPaidCents !== totalCents))
+        throw Object.assign(new Error("O desconto de 5% exige pagamento integral em uma única forma: Pix ou dinheiro."), { status: 400 });
       const saleKey = createHash("sha256").update(`${appointmentId}|${saleLines.map(({ kind, id }) => `${kind}:${id}`).sort().join(",")}`).digest("hex");
       const code = `VEN-${Date.now().toString(36).toUpperCase()}-${randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase()}`;
       let allocatedItemCents = 0;
@@ -700,19 +756,41 @@ export async function createSalesFromRequests(
         receivable: { create: {
           totalAmount: fromCents(totalCents),
           dueDate: saleDate,
-          installmentCount: installments,
-          preferredPaymentMethod: paymentMethod,
+          installmentCount: 1,
+          preferredPaymentMethod: paymentDetails.length === 1 ? paymentDetails[0].method : null,
           status: FinancialStatus.PENDING,
-          installments: { create: Array.from({ length: installments }, (_, index) => {
-            const monthDate = new Date(Date.UTC(saleDate.getUTCFullYear(), saleDate.getUTCMonth() + index, 1));
-            const lastDay = new Date(Date.UTC(monthDate.getUTCFullYear(), monthDate.getUTCMonth() + 1, 0)).getUTCDate();
-            const dueDate = new Date(Date.UTC(monthDate.getUTCFullYear(), monthDate.getUTCMonth(), Math.min(saleDate.getUTCDate(), lastDay)));
-            const baseCents = Math.floor(totalCents / installments);
-            const installmentCents = baseCents + (index < totalCents % installments ? 1 : 0);
-            return { number: index + 1, dueDate, amount: fromCents(installmentCents) };
-          }) },
+          installments: { create: [{ number: 1, dueDate: saleDate, amount: fromCents(totalCents) }] },
         } },
-      }, include: { receivable: true } });
+      }, include: { receivable: { include: { installments: true } } } });
+      const receivableInstallment = sale.receivable?.installments[0];
+      if (paymentDetails.length && !receivableInstallment)
+        throw Object.assign(new Error("Não foi possível criar a parcela financeira da venda."), { status: 409 });
+      let paidCents = 0;
+      for (const [paymentIndex, payment] of paymentDetails.entries()) {
+        const amountCents = toCents(payment.amount);
+        if (amountCents <= 0 || amountCents > totalCents - paidCents)
+          throw Object.assign(new Error("Um dos pagamentos excede o saldo pendente da venda."), { status: 400 });
+        const account = await requireOpenCashSession(tx, payment.accountId);
+        const paymentKey = `secretary-payment:${saleKey}:${paymentIndex}`;
+        const createdPayment = await tx.financialReceivablePayment.create({ data: {
+          receivableId: sale.receivable!.id, installmentId: receivableInstallment!.id, accountId: account.id,
+          amount: fromCents(amountCents), paymentDate: payment.paymentDate, method: payment.method,
+          installments: payment.installments, idempotencyKey: paymentKey, createdById: userId,
+        } });
+        await tx.financialMovement.create({ data: {
+          accountId: account.id, type: FinancialMovementType.ENTRADA, amount: fromCents(amountCents), movementDate: payment.paymentDate,
+          description: `Recebimento da venda ${sale.code}`, originType: "RECEBIMENTO_VENDA", originId: sale.id,
+          idempotencyKey: `receivable-payment:${paymentKey}`, receivablePaymentId: createdPayment.id, createdById: userId,
+        } });
+        await tx.financialReceivableAllocation.create({ data: { paymentId: createdPayment.id, installmentId: receivableInstallment!.id, amount: fromCents(amountCents) } });
+        paidCents += amountCents;
+      }
+      if (paidCents > 0) {
+        const status = statusFor(totalCents, paidCents);
+        await tx.financialReceivableInstallment.update({ where: { id: receivableInstallment!.id }, data: { paidAmount: fromCents(paidCents), status } });
+        await tx.financialReceivable.update({ where: { id: sale.receivable!.id }, data: { paidAmount: fromCents(paidCents), status } });
+        await tx.financialSale.update({ where: { id: sale.id }, data: { status } });
+      }
       createdSales.push(sale);
     }
 

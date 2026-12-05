@@ -39,6 +39,9 @@ const localDate = () => { const now = new Date(); return `${now.getFullYear()}-$
 const makeIdempotencyKey = () => globalThis.crypto?.randomUUID?.() || `mc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const displayDate = (value?: string) => value ? new Date(`${String(value).slice(0, 10)}T12:00:00`).toLocaleDateString("pt-BR") : "—";
 const getError = (error: unknown) => error instanceof Error ? error.message : "Não foi possível concluir a operação.";
+const paymentNet = (payment: Row) => Math.max(0, Number(payment.amount || 0) - Number(payment.reversedAmount || 0));
+const paymentText = (payment: Row) => `${methodLabel[payment.method] || payment.method || "Pagamento"}${payment.method === "CREDIT_CARD" ? ` ${Number(payment.installments || 1)}x` : ""} · ${money(paymentNet(payment))} · ${displayDate(payment.paymentDate)}`;
+const salePayments = (row: Row): Row[] => Array.isArray(row.receivable?.payments) ? row.receivable.payments : [];
 
 export function FinancialPage({ module }: { module: FinancialModule }) {
   const config = pageConfig[module];
@@ -106,15 +109,20 @@ export function FinancialPage({ module }: { module: FinancialModule }) {
   }, [settlement]);
 
   const entries = useMemo<Entry[]>(() => {
-    if (module === "sales" || module === "finance") return sales.map((row) => ({ id: row.id, description: `${row.code} · ${row.serviceDescription}`, person: row.patient?.fullName || "—", date: row.saleDate, status: statusLabel[row.status] || row.status, value: Number(row.totalAmount || 0), paid: Number(row.receivable?.paidAmount || 0), balance: Math.max(0, Number(row.totalAmount || 0) - Number(row.receivable?.paidAmount || 0)), kind: "Venda", raw: row }));
+    if (module === "sales" || module === "finance") return sales.map((row) => {
+      const payments = salePayments(row);
+      const paid = payments.length ? payments.reduce((sum, payment) => sum + paymentNet(payment), 0) : Number(row.receivable?.paidAmount || 0);
+      return { id: row.id, description: `${row.code} · ${row.serviceDescription}`, person: row.patient?.fullName || "—", date: row.saleDate, status: statusLabel[row.status] || row.status, value: Number(row.totalAmount || 0), paid, balance: Math.max(0, Number(row.totalAmount || 0) - paid), kind: "Venda", raw: row };
+    });
     if (module === "accounts") {
       const rows = accountsTab === "receber" ? receivables : payables;
       return rows.map((row) => {
         const isReceivable = accountsTab === "receber";
         const total = Number(isReceivable ? row.totalAmount : row.amount || 0);
-        const paid = Number(row.paidAmount || 0);
+        const payments = isReceivable && Array.isArray(row.payments) ? row.payments : [];
+        const paid = payments.length ? payments.reduce((sum: number, payment: Row) => sum + paymentNet(payment), 0) : Number(row.paidAmount || 0);
         const status = statusLabel[row.status] || row.status;
-        const lastPayment = row.payments?.[0];
+        const lastPayment = row.payments?.[row.payments.length - 1];
         const person = isReceivable ? row.sale?.patient?.fullName || "—" : row.supplier?.name || row.supplier?.legalName || "—";
         const latestPayment = lastPayment ? ` · ${methodLabel[lastPayment.method] || lastPayment.method} ${displayDate(lastPayment.paymentDate)}` : "";
         return { id: row.id, description: isReceivable ? `${row.sale?.code || "Venda"} · ${row.sale?.serviceDescription || "Serviço"}` : row.description, person: `${person}${latestPayment}`, date: row.dueDate, status, value: total, paid, balance: Math.max(0, total - paid), kind: isReceivable ? "A receber" : "A pagar", raw: row };
@@ -125,7 +133,7 @@ export function FinancialPage({ module }: { module: FinancialModule }) {
 
   const periodStart = Date.now() - Number(period) * 86_400_000;
   const filtered = useMemo(() => entries.filter((entry) => {
-    const matchesText = `${entry.description} ${entry.person}`.toLocaleLowerCase("pt-BR").includes(query.toLocaleLowerCase("pt-BR"));
+    const matchesText = `${entry.description} ${entry.person} ${entry.raw.patientName || ""}`.toLocaleLowerCase("pt-BR").includes(query.toLocaleLowerCase("pt-BR"));
     const date = new Date(`${String(entry.date).slice(0, 10)}T23:59:59`).getTime();
     const matchesPeriod = !Number.isNaN(date) && date >= periodStart;
     const matchesStatus = statusFilter === "TODOS" || entry.status === statusFilter;
@@ -168,7 +176,7 @@ export function FinancialPage({ module }: { module: FinancialModule }) {
     setSaving(true); setError("");
     try {
       const endpoint = settlement.kind === "receivable" ? "receivables" : "payables";
-      await request(`/financial/${endpoint}/${settlement.id}/payments`, { method: "POST", body: JSON.stringify({ amount: Number(form.value), accountId: Number(form.accountId), paymentDate: form.date, method: form.method, idempotencyKey: settlement.idempotencyKey }) });
+      await request(`/financial/${endpoint}/${settlement.id}/payments`, { method: "POST", body: JSON.stringify({ amount: Number(form.value), accountId: Number(form.accountId), paymentDate: form.date, method: form.method, installments: form.method === "CREDIT_CARD" ? Number(form.installments || 1) : 1, idempotencyKey: settlement.idempotencyKey }) });
       setSettlement(null); await reload();
     } catch (cause) { setError(getError(cause)); }
     finally { setSaving(false); }
@@ -213,7 +221,7 @@ export function FinancialPage({ module }: { module: FinancialModule }) {
         <label className="financial-filter"><Filter size={15} /><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="TODOS">Todos os status</option><option value="Pendente">Pendentes</option><option value="Parcial">Parciais</option><option value="Pago">Pagos</option><option value="Cancelado">Cancelados</option></select></label>
       </div>
       <div className="financial-table-wrap">
-        {loading ? <div className="financial-empty" role="status">Carregando dados financeiros…</div> : filtered.length === 0 ? <div className="financial-empty"><span><Icon size={25} /></span><strong>{config.empty}</strong><p>Os dados desta tela são carregados do razão financeiro.</p>{module === "sales" && <button className="secondary" type="button" onClick={() => openForm("sale")}><FilePlus2 size={16} /> Nova venda</button>}</div> : <table className="financial-table"><thead><tr>{config.headers.map((header) => <th key={header}>{header}</th>)}{(module === "accounts" || module === "cash") && <th>Ações</th>}</tr></thead><tbody>{filtered.map((entry) => <tr key={`${entry.kind}-${entry.id}`}><td><strong>{entry.description}</strong>{module === "accounts" && entry.paid ? <small className="financial-row-subtitle">Pago {money(entry.paid)} de {money(entry.value)}</small> : null}</td><td>{entry.person}</td><td>{displayDate(entry.date)}</td><td><span className={`financial-status ${entry.status === "Pago" || entry.status === "Entrada" || entry.status === "Suprimento" ? "confirmed" : entry.status === "Cancelado" || entry.status === "Saída" || entry.status === "Sangria" ? "pending" : "pending"}`}>{entry.status}</span></td><td><strong>{money(module === "accounts" ? Number(entry.balance || 0) : entry.value)}</strong></td>{(module === "accounts" || module === "cash") && <td>{module === "accounts" && entry.balance! > 0 && (entry.status === "Pendente" || entry.status === "Parcial") ? <button className="secondary financial-row-action" type="button" onClick={() => { setSettlement({ kind: accountsTab === "receber" ? "receivable" : "payable", id: entry.id, description: entry.description, balance: Number(entry.balance) }); setForm({ ...form, value: String(Number(entry.balance).toFixed(2)), accountId: String(accounts[0]?.id || ""), date: localDate(), method: "PIX" }); }}>Baixar</button> : module === "cash" ? <small>{entry.raw.originType || "—"}</small> : "—"}</td>}</tr>)}</tbody></table>}
+        {loading ? <div className="financial-empty" role="status">Carregando dados financeiros…</div> : filtered.length === 0 ? <div className="financial-empty"><span><Icon size={25} /></span><strong>{config.empty}</strong><p>Os dados desta tela são carregados do razão financeiro.</p>{module === "sales" && <button className="secondary" type="button" onClick={() => openForm("sale")}><FilePlus2 size={16} /> Nova venda</button>}</div> : <table className="financial-table"><thead><tr>{config.headers.map((header) => <th key={header}>{header}</th>)}{(module === "accounts" || module === "cash") && <th>Ações</th>}</tr></thead><tbody>{filtered.map((entry) => <tr key={`${entry.kind}-${entry.id}`}><td><strong>{entry.description}</strong>{(module === "sales" || module === "finance") && <><small className="financial-row-subtitle">Pago na venda: {money(entry.paid || 0)}</small>{salePayments(entry.raw).map((payment, index) => <small className="financial-row-subtitle" key={`${payment.paymentDate}-${index}`}>{paymentText(payment)}{payment.account?.name ? ` · ${payment.account.name}` : ""}</small>)}</>}{module === "accounts" && entry.paid ? <small className="financial-row-subtitle">Pago nesta conta: {money(entry.paid)} de {money(entry.value)}</small> : null}{module === "accounts" && accountsTab === "receber" && entry.raw.patientPaidTotal != null ? <small className="financial-row-subtitle">Total pago pela paciente: {money(Number(entry.raw.patientPaidTotal))}</small> : null}{module === "accounts" && accountsTab === "receber" && Array.isArray(entry.raw.payments) && entry.raw.payments.map((payment: Row, index: number) => <small className="financial-row-subtitle" key={`${payment.paymentDate}-${index}`}>{paymentText(payment)}</small>)}{module === "cash" && entry.raw.patientName && <small className="financial-row-subtitle">Paciente: {entry.raw.patientName}{entry.raw.patientPaidTotal != null ? ` · Total pago: ${money(Number(entry.raw.patientPaidTotal))}` : ""}</small>}</td><td>{entry.person}{(module === "sales" || module === "finance") && entry.raw.patientPaidTotal != null && <small className="financial-row-subtitle">Total pago pela paciente: {money(Number(entry.raw.patientPaidTotal))}</small>}</td><td>{displayDate(entry.date)}</td><td><span className={`financial-status ${entry.status === "Pago" || entry.status === "Entrada" || entry.status === "Suprimento" ? "confirmed" : entry.status === "Cancelado" || entry.status === "Saída" || entry.status === "Sangria" ? "pending" : "pending"}`}>{entry.status}</span></td><td><strong>{money(module === "accounts" ? Number(entry.balance || 0) : entry.value)}</strong></td>{(module === "accounts" || module === "cash") && <td>{module === "accounts" && entry.balance! > 0 && (entry.status === "Pendente" || entry.status === "Parcial") ? <button className="secondary financial-row-action" type="button" onClick={() => { setSettlement({ kind: accountsTab === "receber" ? "receivable" : "payable", id: entry.id, description: entry.description, balance: Number(entry.balance) }); setForm({ ...form, value: String(Number(entry.balance).toFixed(2)), accountId: String(accounts[0]?.id || ""), date: localDate(), method: "PIX", installments: "1" }); }}>Baixar</button> : module === "cash" ? <small>{entry.raw.originType || "—"}</small> : "—"}</td>}</tr>)}</tbody></table>}
       </div>
     </section>
 
