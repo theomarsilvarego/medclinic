@@ -13,6 +13,7 @@ import type { Row } from "../../lib/app";
 import { submitAppointment } from "../../lib/appointments";
 import { AppointmentModal } from "../../components/appointments/AppointmentModal";
 import { BillingModal, type PaymentAccount, type PaymentLine, type PaymentMethod } from "./BillingModal";
+import { followTotal, preferredAccountId } from "./billingHelpers";
 import { BillingDetailsModal } from "./BillingDetailsModal";
 import { RequestDetailsModal } from "./RequestDetailsModal";
 import { VisitSales } from "./VisitSales";
@@ -126,6 +127,7 @@ export function SecretaryDashboard() {
   const [paymentAccounts, setPaymentAccounts] = useState<PaymentAccount[]>([]);
   const [paymentLines, setPaymentLines] = useState<PaymentLine[]>([]);
   const [discountEnabled, setDiscountEnabled] = useState(false);
+  const [accountsLoading, setAccountsLoading] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -292,11 +294,12 @@ export function SecretaryDashboard() {
     (sum, item) => sum + (item.amount === null ? 0 : Number(item.amount) || 0),
     0,
   );
-  const billingItems = selectedItems.filter((item) =>
-    billingItemKeys.includes(requestKey(item)),
-  );
+  const billingVisit = visits.find((visit) => visit.requests.some((item) => selectedItems.includes(item)));
+  // Itens desmarcados continuam na lista do modal para poderem ser marcados de novo.
+  const billingItems = selectedItems;
   const billableItems = billingItems.filter(
     (item) =>
+      billingItemKeys.includes(requestKey(item)) &&
       item.amount !== null &&
       Number.isFinite(Number(item.amount)) &&
       Number(item.amount) > 0,
@@ -361,6 +364,7 @@ export function SecretaryDashboard() {
     setBillingItemKeys(selectedItems.map(requestKey));
     setDiscountEnabled(false);
     setPaymentAccounts([]);
+    setAccountsLoading(true);
     const initialAmountCents = selectedItems.reduce((sum, item) => {
       const amount = Number(item.amount);
       return item.amount !== null && Number.isFinite(amount) && amount > 0 ? sum + Math.round(amount * 100) : sum;
@@ -370,9 +374,11 @@ export function SecretaryDashboard() {
     try {
       const accounts: PaymentAccount[] = await request("/secretary/dashboard/payment-accounts");
       setPaymentAccounts(accounts || []);
-      setPaymentLines((current) => current.map((line, index) => index === 0 && !line.accountId ? { ...line, accountId: String(accounts?.[0]?.id || "") } : line));
+      setPaymentLines((current) => current.map((line) => line.accountId ? line : { ...line, accountId: preferredAccountId(accounts || [], line.method) }));
     } catch (cause: any) {
       setError(cause.message || "Não foi possível carregar as contas financeiras para recebimento.");
+    } finally {
+      setAccountsLoading(false);
     }
   }
 
@@ -380,6 +386,7 @@ export function SecretaryDashboard() {
     const currentLine = paymentLines.find((line) => line.id === id);
     if (!currentLine) return;
     const nextMethod = patch.method || currentLine.method;
+    if (patch.method) patch = { ...patch, installments: 1, accountId: preferredAccountId(paymentAccounts, patch.method, currentLine.accountId) };
     const methodRemovesDiscount = nextMethod !== "PIX" && nextMethod !== "CASH";
     const currentLineIsFull = Math.round(Number(currentLine.amount) * 100) === billingTotalCents;
     const changedAmountIsFull = patch.amount === undefined || Math.round(Number(patch.amount) * 100) === billingTotalCents;
@@ -395,18 +402,27 @@ export function SecretaryDashboard() {
     setPaymentLines((current) => current.map((line) => line.id === id ? { ...line, ...patch } : line));
   }
 
-  function addPaymentLine() {
-    if (discountEnabled) {
-      const currentLine = paymentLines[0];
-      const restoreGrossAmount = currentLine && Math.round(Number(currentLine.amount) * 100) === billingTotalCents;
-      setPaymentLines((current) => [
-        ...current.map((line, index) => index === 0 && restoreGrossAmount ? { ...line, amount: billingSubtotal.toFixed(2) } : line),
-        newPaymentLine(0, String(paymentAccounts[0]?.id || ""), localDate(new Date())),
-      ]);
-      setDiscountEnabled(false);
-      return;
-    }
-    setPaymentLines((current) => current.length >= 30 ? current : [...current, newPaymentLine(0, String(paymentAccounts[0]?.id || ""), localDate(new Date()))]);
+  function addPaymentLine(method: PaymentMethod) {
+    // Ao dividir um pagamento com desconto, o desconto cai e o total volta ao valor cheio.
+    const total = discountEnabled ? billingSubtotalCents : billingTotalCents;
+    setDiscountEnabled(false);
+    setPaymentLines((current) => {
+      if (current.length >= 30) return current;
+      const lines = discountEnabled ? followTotal(current, billingTotalCents, billingSubtotalCents) : current;
+      const informed = lines.reduce((sum, line) => sum + (Math.round(Number(line.amount) * 100) || 0), 0);
+      const line = newPaymentLine(Math.max(0, total - informed), preferredAccountId(paymentAccounts, method), localDate(new Date()));
+      return [...lines, { ...line, method, amount: total > informed ? line.amount : "" }];
+    });
+  }
+
+  function toggleItem(key: string) {
+    const keys = billingItemKeys.includes(key) ? billingItemKeys.filter((value) => value !== key) : [...billingItemKeys, key];
+    const nextCents = selectedItems
+      .filter((item) => keys.includes(requestKey(item)) && Number(item.amount) > 0)
+      .reduce((sum, item) => sum + Math.round(Number(item.amount) * 100), 0);
+    setBillingItemKeys(keys);
+    setPaymentLines((current) => followTotal(current, billingTotalCents, nextCents));
+    setDiscountEnabled(false);
   }
 
   function removePaymentLine(id: string) {
@@ -546,7 +562,7 @@ export function SecretaryDashboard() {
         </div>
       </div>
 
-      {error && !appointmentDraft && (
+      {error && !appointmentDraft && !billingModalOpen && (
         <div className="error page-error" role="alert">
           {error}
         </div>
@@ -798,11 +814,14 @@ export function SecretaryDashboard() {
 
       {billingModalOpen && (
         <BillingModal
+          patientName={billingVisit?.patient.fullName || ""}
+          visitLabel={billingVisit ? `${dateLabel(billingVisit.date)} às ${String(billingVisit.time || "").slice(0, 5)} · ${billingVisit.doctor?.fullName || ""}` : ""}
+          error={error}
+          accountsLoading={accountsLoading}
           billingItems={billingItems}
           billingItemKeys={billingItemKeys}
-          setBillingItemKeys={setBillingItemKeys}
+          toggleItem={toggleItem}
           billingSelected={billingSelected}
-          setError={setError}
           paymentLines={paymentLines}
           paymentAccounts={paymentAccounts}
           updatePaymentLine={updatePaymentLine}
@@ -819,7 +838,7 @@ export function SecretaryDashboard() {
           paymentsOverTotal={paymentsOverTotal}
           paymentLinesValid={paymentLinesValid}
           confirmBilling={confirmBilling}
-          close={() => setBillingModalOpen(false)}
+          close={() => { setError(""); setBillingModalOpen(false); }}
         />
       )}
       {receiving && (
