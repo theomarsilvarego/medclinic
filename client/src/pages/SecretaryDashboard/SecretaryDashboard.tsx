@@ -15,6 +15,10 @@ import { AppointmentModal } from "../../components/appointments/AppointmentModal
 import { BillingModal, type PaymentAccount, type PaymentLine, type PaymentMethod } from "./BillingModal";
 import { BillingDetailsModal } from "./BillingDetailsModal";
 import { RequestDetailsModal } from "./RequestDetailsModal";
+import { VisitSales } from "./VisitSales";
+import { ReceiveBalanceModal } from "./ReceiveBalanceModal";
+import { financeTotals, matchesFinanceFilter, patientSituation, type FinanceFilter, type VisitSale } from "./secretaryFinance";
+import { paymentMethodLabel } from "../../lib/finance";
 import "./SecretaryDashboard.css";
 
 type RequestItem = {
@@ -43,6 +47,7 @@ type Visit = {
   insurance: { id: number; name: string };
   doctor: { id: number; fullName: string };
   requests: RequestItem[];
+  sales?: VisitSale[];
 };
 type PatientSummary = {
   id: number;
@@ -100,6 +105,8 @@ export function SecretaryDashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
+  const [financeFilter, setFinanceFilter] = useState<FinanceFilter>("TODAS");
+  const [receiving, setReceiving] = useState<{ sale: VisitSale; patient: string } | null>(null);
   const [billing, setBilling] = useState<{
     patient: PatientSummary;
     item: RequestItem;
@@ -261,31 +268,15 @@ export function SecretaryDashboard() {
 
   const filteredPatients = useMemo(() => {
     const query = search.trim().toLocaleLowerCase("pt-BR");
-    if (!query) return patients;
     return patients.filter((patient) =>
-      patient.fullName.toLocaleLowerCase("pt-BR").includes(query),
+      patient.fullName.toLocaleLowerCase("pt-BR").includes(query) &&
+      matchesFinanceFilter(patient.visits, financeFilter),
     );
-  }, [patients, search]);
+  }, [patients, search, financeFilter]);
 
-  const totalRequests = visits.reduce(
-    (sum, visit) => sum + visit.requests.length,
-    0,
-  );
-  const totalAmount = visits.reduce(
-    (sum, visit) =>
-      sum +
-      visit.requests.reduce(
-        (requestSum, item) =>
-          requestSum + (item.amount === null ? 0 : Number(item.amount) || 0),
-        0,
-      ),
-    0,
-  );
-  const unpricedCount = visits.reduce(
-    (sum, visit) =>
-      sum + visit.requests.filter((item) => item.amount === null).length,
-    0,
-  );
+  const dayTotals = useMemo(() => financeTotals(visits), [visits]);
+  const totalRequests = visits.reduce((sum, visit) => sum + visit.requests.length, 0);
+  const dayLabel = date === today ? "hoje" : `em ${dateLabel(date)}`;
   const selectedItems = useMemo(
     () =>
       visits
@@ -349,6 +340,13 @@ export function SecretaryDashboard() {
         ? current.filter((value) => value !== key)
         : [...current, key],
     );
+  }
+  function selectVisitPending(visit: Visit) {
+    const keys = visit.requests
+      .filter((item) => item.billingStatus === "A_FATURAR" && Number(item.amount) > 0)
+      .map(requestKey);
+    // Cada faturamento com pagamento pertence a um único atendimento.
+    setSelectedRequests(keys);
   }
   async function openBillingModal() {
     if (!selectedItems.length) return;
@@ -510,7 +508,7 @@ export function SecretaryDashboard() {
           <p className="eyebrow">GESTÃO CLÍNICA</p>
           <h1>Pacientes atendidas</h1>
           <p className="muted">
-            Solicitações dos atendimentos finalizados hoje pela equipe médica.
+            Cobranças e pagamentos dos atendimentos finalizados {dayLabel}.
           </p>
         </div>
         <div className="secretary-heading-actions">
@@ -560,25 +558,45 @@ export function SecretaryDashboard() {
       )}
 
       <div
-        className="secretary-summary-grid"
-        aria-label="Resumo dos atendimentos"
+        className="secretary-summary-grid secretary-summary-finance"
+        aria-label="Resumo financeiro dos atendimentos"
       >
         <article className="secretary-summary-card">
-          <span>Pacientes atendidas hoje</span>
+          <span>Pacientes atendidas {dayLabel}</span>
           <strong>{patients.length}</strong>
-        </article>
-        <article className="secretary-summary-card">
-          <span>Solicitações</span>
-          <strong>{totalRequests}</strong>
+          <small>{totalRequests} solicitação(ões)</small>
         </article>
         <article className="secretary-summary-card secretary-summary-total">
-          <span>Total conhecido das solicitações</span>
-          <strong>{money(totalAmount)}</strong>
-          {unpricedCount > 0 && (
-            <small>{unpricedCount} solicitação(ões) sem preço vinculado</small>
-          )}
+          <span>A faturar</span>
+          <strong>{money(dayTotals.toBill)}</strong>
+          <small>
+            {dayTotals.pendingRequests} pendente(s)
+            {dayTotals.unpriced > 0 ? ` · ${dayTotals.unpriced} sem preço` : ""}
+          </small>
+        </article>
+        <article className="secretary-summary-card">
+          <span>Faturado</span>
+          <strong>{money(dayTotals.billed)}</strong>
+          <small>{dayTotals.sales} venda(s)</small>
+        </article>
+        <article className="secretary-summary-card">
+          <span>Recebido</span>
+          <strong className="is-paid">{money(dayTotals.paid)}</strong>
+        </article>
+        <article className="secretary-summary-card">
+          <span>Saldo em aberto</span>
+          <strong className="is-open">{money(dayTotals.open)}</strong>
         </article>
       </div>
+
+      {dayTotals.methods.length > 0 && (
+        <div className="secretary-methods" aria-label="Recebimentos por forma de pagamento">
+          Recebido por forma:
+          {dayTotals.methods.map(({ method, amount }) => (
+            <span key={method}>{paymentMethodLabel[method] || method}<strong>{money(amount)}</strong></span>
+          ))}
+        </div>
+      )}
 
       <div className="secretary-list-toolbar">
         <label className="secretary-search">
@@ -591,7 +609,13 @@ export function SecretaryDashboard() {
             aria-label="Buscar paciente pelo nome"
           />
         </label>
-        <span>{filteredPatients.length} paciente(s)</span>
+        <div className="secretary-filters" role="group" aria-label="Filtrar por situação financeira">
+          {([["TODAS", "Todas"], ["A_FATURAR", "A faturar"], ["EM_ABERTO", "Saldo em aberto"], ["QUITADAS", "Quitadas"]] as [FinanceFilter, string][]).map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={financeFilter === value} onClick={() => setFinanceFilter(value)}>
+              {label} ({patients.filter((patient) => matchesFinanceFilter(patient.visits, value)).length})
+            </button>
+          ))}
+        </div>
       </div>
 
       {loading ? (
@@ -600,37 +624,48 @@ export function SecretaryDashboard() {
         </div>
       ) : filteredPatients.length === 0 ? (
         <div className="secretary-state-card">
-          {search
-            ? "Nenhuma paciente encontrada para esta busca."
-            : "Ainda não há atendimentos finalizados hoje."}
+          {search || financeFilter !== "TODAS"
+            ? "Nenhuma paciente encontrada para esta busca ou filtro."
+            : `Não há atendimentos finalizados ${dayLabel}.`}
         </div>
       ) : (
         <div className="secretary-patient-list">
-          {filteredPatients.map((patient) => (
+          {filteredPatients.map((patient) => {
+            const totals = financeTotals(patient.visits);
+            const situation = patientSituation(totals);
+            return (
             <article className="secretary-patient-card" key={patient.id}>
               <header className="secretary-patient-header">
                 <div>
                   <span className="secretary-section-kicker">PACIENTE</span>
-                  <h2>{patient.fullName}</h2>
+                  <h2>
+                    {patient.fullName}
+                    <span className={`secretary-badge secretary-badge-${situation.tone}`}>{situation.label}</span>
+                  </h2>
                   <p>
                     Atendimento finalizado ·{" "}
                     {patient.visits[0]?.insurance?.name ||
                       "Convênio não informado"}
                   </p>
                 </div>
-                <div className="secretary-patient-total">
-                  <span>Total das solicitações</span>
-                  <strong>{money(patient.total)}</strong>
-                  {patient.unpriced > 0 && (
-                    <small>{patient.unpriced} sem preço vinculado</small>
-                  )}
+                <div className="secretary-patient-figures">
+                  <div><span>A faturar</span><strong>{money(totals.toBill)}</strong></div>
+                  <div className="is-paid"><span>Recebido</span><strong>{money(totals.paid)}</strong></div>
+                  <div className={totals.open > 0 ? "is-open" : ""}><span>Em aberto</span><strong>{money(totals.open)}</strong></div>
                 </div>
               </header>
 
               <div className="secretary-visits">
                 {patient.visits.map((visit) => (
                   <section className="secretary-visit" key={visit.id}>
-                    <div className="secretary-visit-heading"></div>
+                    <div className="secretary-visit-heading">
+                      <span>{String(visit.time || "").slice(0, 5)} · {visit.doctor?.fullName}</span>
+                      {visit.requests.some((item) => item.billingStatus === "A_FATURAR" && Number(item.amount) > 0) && (
+                        <button type="button" className="secretary-link" onClick={() => selectVisitPending(visit)}>
+                          Selecionar pendentes
+                        </button>
+                      )}
+                    </div>
                     {visit.requests.length === 0 ? (
                       <p className="secretary-empty-request">
                         Nenhuma solicitação registrada neste atendimento.
@@ -731,11 +766,13 @@ export function SecretaryDashboard() {
                         ))}
                       </div>
                     )}
+                    <VisitSales sales={visit.sales || []} onReceive={(sale) => { setScheduleSuccess(""); setReceiving({ sale, patient: patient.fullName }); }} />
                   </section>
                 ))}
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
       {selectedItems.length > 0 && (
@@ -783,6 +820,14 @@ export function SecretaryDashboard() {
           paymentLinesValid={paymentLinesValid}
           confirmBilling={confirmBilling}
           close={() => setBillingModalOpen(false)}
+        />
+      )}
+      {receiving && (
+        <ReceiveBalanceModal
+          sale={receiving.sale}
+          patient={receiving.patient}
+          close={() => setReceiving(null)}
+          onSaved={(message) => { setReceiving(null); void load().then(() => setScheduleSuccess(message)); }}
         />
       )}
       {billing && <BillingDetailsModal billing={billing} close={() => setBilling(null)} />}
