@@ -12,9 +12,14 @@ import { API, money, request } from "../../lib/app";
 import type { Row } from "../../lib/app";
 import { submitAppointment } from "../../lib/appointments";
 import { AppointmentModal } from "../../components/appointments/AppointmentModal";
-import { BillingModal } from "./BillingModal";
+import { BillingModal, type PaymentAccount, type PaymentLine, type PaymentMethod } from "./BillingModal";
+import { followTotal, preferredAccountId } from "./billingHelpers";
 import { BillingDetailsModal } from "./BillingDetailsModal";
 import { RequestDetailsModal } from "./RequestDetailsModal";
+import { VisitSales } from "./VisitSales";
+import { ReceiveBalanceModal } from "./ReceiveBalanceModal";
+import { financeTotals, matchesFinanceFilter, patientSituation, type FinanceFilter, type VisitSale } from "./secretaryFinance";
+import { paymentMethodLabel } from "../../lib/finance";
 import "./SecretaryDashboard.css";
 
 type RequestItem = {
@@ -43,6 +48,7 @@ type Visit = {
   insurance: { id: number; name: string };
   doctor: { id: number; fullName: string };
   requests: RequestItem[];
+  sales?: VisitSale[];
 };
 type PatientSummary = {
   id: number;
@@ -52,7 +58,6 @@ type PatientSummary = {
   total: number;
   unpriced: number;
 };
-type PaymentMethod = "PIX" | "DEBIT_CARD" | "CREDIT_CARD" | "CASH";
 
 function dateLabel(value: string) {
   if (!value) return "—";
@@ -84,6 +89,16 @@ function schedulingStatusLabel(
 function localDate(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
+function newPaymentLine(amountCents: number, accountId: string, paymentDate: string): PaymentLine {
+  return {
+    id: `payment-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    method: "PIX",
+    amount: (amountCents / 100).toFixed(2),
+    paymentDate,
+    accountId,
+    installments: 1,
+  };
+}
 export function SecretaryDashboard() {
   const today = localDate(new Date());
   const [visits, setVisits] = useState<Visit[]>([]);
@@ -91,6 +106,8 @@ export function SecretaryDashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
+  const [financeFilter, setFinanceFilter] = useState<FinanceFilter>("TODAS");
+  const [receiving, setReceiving] = useState<{ sale: VisitSale; patient: string } | null>(null);
   const [billing, setBilling] = useState<{
     patient: PatientSummary;
     item: RequestItem;
@@ -107,9 +124,10 @@ export function SecretaryDashboard() {
   const [appointmentSaving, setAppointmentSaving] = useState(false);
   const [scheduleSuccess, setScheduleSuccess] = useState("");
   const [billingItemKeys, setBillingItemKeys] = useState<string[]>([]);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("PIX");
+  const [paymentAccounts, setPaymentAccounts] = useState<PaymentAccount[]>([]);
+  const [paymentLines, setPaymentLines] = useState<PaymentLine[]>([]);
   const [discountEnabled, setDiscountEnabled] = useState(false);
-  const [installments, setInstallments] = useState(1);
+  const [accountsLoading, setAccountsLoading] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -252,31 +270,15 @@ export function SecretaryDashboard() {
 
   const filteredPatients = useMemo(() => {
     const query = search.trim().toLocaleLowerCase("pt-BR");
-    if (!query) return patients;
     return patients.filter((patient) =>
-      patient.fullName.toLocaleLowerCase("pt-BR").includes(query),
+      patient.fullName.toLocaleLowerCase("pt-BR").includes(query) &&
+      matchesFinanceFilter(patient.visits, financeFilter),
     );
-  }, [patients, search]);
+  }, [patients, search, financeFilter]);
 
-  const totalRequests = visits.reduce(
-    (sum, visit) => sum + visit.requests.length,
-    0,
-  );
-  const totalAmount = visits.reduce(
-    (sum, visit) =>
-      sum +
-      visit.requests.reduce(
-        (requestSum, item) =>
-          requestSum + (item.amount === null ? 0 : Number(item.amount) || 0),
-        0,
-      ),
-    0,
-  );
-  const unpricedCount = visits.reduce(
-    (sum, visit) =>
-      sum + visit.requests.filter((item) => item.amount === null).length,
-    0,
-  );
+  const dayTotals = useMemo(() => financeTotals(visits), [visits]);
+  const totalRequests = visits.reduce((sum, visit) => sum + visit.requests.length, 0);
+  const dayLabel = date === today ? "hoje" : `em ${dateLabel(date)}`;
   const selectedItems = useMemo(
     () =>
       visits
@@ -292,23 +294,44 @@ export function SecretaryDashboard() {
     (sum, item) => sum + (item.amount === null ? 0 : Number(item.amount) || 0),
     0,
   );
-  const billingItems = selectedItems.filter((item) =>
-    billingItemKeys.includes(requestKey(item)),
-  );
+  const billingVisit = visits.find((visit) => visit.requests.some((item) => selectedItems.includes(item)));
+  // Itens desmarcados continuam na lista do modal para poderem ser marcados de novo.
+  const billingItems = selectedItems;
   const billableItems = billingItems.filter(
     (item) =>
+      billingItemKeys.includes(requestKey(item)) &&
       item.amount !== null &&
       Number.isFinite(Number(item.amount)) &&
       Number(item.amount) > 0,
   );
-  const billingSubtotal = billableItems.reduce(
-    (sum, item) => sum + Number(item.amount),
+  const billingSubtotalCents = billableItems.reduce(
+    (sum, item) => sum + Math.round(Number(item.amount) * 100),
     0,
   );
-  const discountAllowed = paymentMethod === "PIX" || paymentMethod === "CASH";
-  const billingDiscount =
-    discountEnabled && discountAllowed ? billingSubtotal * 0.05 : 0;
-  const billingTotal = billingSubtotal - billingDiscount;
+  const billingSubtotal = billingSubtotalCents / 100;
+  const singlePayment = paymentLines.length === 1 ? paymentLines[0] : null;
+  const discountMethodAllowed = singlePayment?.method === "PIX" || singlePayment?.method === "CASH";
+  const candidateDiscountCents = Math.round(billingSubtotalCents * 0.05);
+  const paymentMatchesDiscountedTotal = Boolean(singlePayment && Math.round(Number(singlePayment.amount) * 100) === billingSubtotalCents - candidateDiscountCents);
+  const billingDiscountCents = discountEnabled && discountMethodAllowed && paymentMatchesDiscountedTotal ? candidateDiscountCents : 0;
+  const billingDiscount = billingDiscountCents / 100;
+  const billingTotalCents = billingSubtotalCents - billingDiscountCents;
+  const billingTotal = billingTotalCents / 100;
+  const paymentsTotalCents = paymentLines.reduce((sum, line) => {
+    const amount = Number(line.amount);
+    return sum + (Number.isFinite(amount) ? Math.round(amount * 100) : 0);
+  }, 0);
+  const paymentsTotal = paymentsTotalCents / 100;
+  const paymentsOverTotal = paymentsTotalCents > billingTotalCents;
+  const paymentLinesValid = paymentLines.every((line) => {
+    const amountCents = Math.round(Number(line.amount) * 100);
+    return Number.isInteger(amountCents) && amountCents > 0 && Boolean(line.paymentDate) && Number(line.accountId) > 0;
+  });
+  const discountEligible = Boolean(
+    singlePayment &&
+    discountMethodAllowed &&
+    Math.round(Number(singlePayment.amount) * 100) === billingTotalCents,
+  );
   function requestKey(item: RequestItem) {
     return `${item.kind}:${item.id}`;
   }
@@ -321,16 +344,120 @@ export function SecretaryDashboard() {
         : [...current, key],
     );
   }
-  function openBillingModal() {
-    if (!selectedItems.length) return;
-    setBillingItemKeys(selectedItems.map(requestKey));
-    setPaymentMethod("PIX");
-    setDiscountEnabled(false);
-    setInstallments(1);
-    setBillingModalOpen(true);
+  function selectVisitPending(visit: Visit) {
+    const keys = visit.requests
+      .filter((item) => item.billingStatus === "A_FATURAR" && Number(item.amount) > 0)
+      .map(requestKey);
+    // Cada faturamento com pagamento pertence a um único atendimento.
+    setSelectedRequests(keys);
   }
+  async function openBillingModal() {
+    if (!selectedItems.length) return;
+    const selectedVisitIds = visits
+      .filter((visit) => visit.requests.some((item) => selectedRequests.includes(requestKey(item)) && item.billingStatus === "A_FATURAR"))
+      .map((visit) => visit.id);
+    if (new Set(selectedVisitIds).size !== 1) {
+      setError("Para vincular corretamente pagamentos e caixa, fature solicitações de um único atendimento por vez.");
+      return;
+    }
+    setError("");
+    setBillingItemKeys(selectedItems.map(requestKey));
+    setDiscountEnabled(false);
+    setPaymentAccounts([]);
+    setAccountsLoading(true);
+    const initialAmountCents = selectedItems.reduce((sum, item) => {
+      const amount = Number(item.amount);
+      return item.amount !== null && Number.isFinite(amount) && amount > 0 ? sum + Math.round(amount * 100) : sum;
+    }, 0);
+    setPaymentLines([newPaymentLine(initialAmountCents, "", localDate(new Date()))]);
+    setBillingModalOpen(true);
+    try {
+      const accounts: PaymentAccount[] = await request("/secretary/dashboard/payment-accounts");
+      setPaymentAccounts(accounts || []);
+      setPaymentLines((current) => current.map((line) => line.accountId ? line : { ...line, accountId: preferredAccountId(accounts || [], line.method) }));
+    } catch (cause: any) {
+      setError(cause.message || "Não foi possível carregar as contas financeiras para recebimento.");
+    } finally {
+      setAccountsLoading(false);
+    }
+  }
+
+  function updatePaymentLine(id: string, patch: Partial<PaymentLine>) {
+    const currentLine = paymentLines.find((line) => line.id === id);
+    if (!currentLine) return;
+    const nextMethod = patch.method || currentLine.method;
+    if (patch.method) patch = { ...patch, installments: 1, accountId: preferredAccountId(paymentAccounts, patch.method, currentLine.accountId) };
+    const methodRemovesDiscount = nextMethod !== "PIX" && nextMethod !== "CASH";
+    const currentLineIsFull = Math.round(Number(currentLine.amount) * 100) === billingTotalCents;
+    const changedAmountIsFull = patch.amount === undefined || Math.round(Number(patch.amount) * 100) === billingTotalCents;
+    const shouldDisableDiscount = discountEnabled && (paymentLines.length !== 1 || methodRemovesDiscount || !changedAmountIsFull);
+    if (shouldDisableDiscount) {
+      setDiscountEnabled(false);
+      const restoreGrossAmount = methodRemovesDiscount && currentLineIsFull;
+      setPaymentLines((current) => current.map((line) => line.id === id
+        ? { ...line, ...patch, ...(restoreGrossAmount ? { amount: billingSubtotal.toFixed(2) } : {}) }
+        : line));
+      return;
+    }
+    setPaymentLines((current) => current.map((line) => line.id === id ? { ...line, ...patch } : line));
+  }
+
+  function addPaymentLine(method: PaymentMethod) {
+    // Ao dividir um pagamento com desconto, o desconto cai e o total volta ao valor cheio.
+    const total = discountEnabled ? billingSubtotalCents : billingTotalCents;
+    setDiscountEnabled(false);
+    setPaymentLines((current) => {
+      if (current.length >= 30) return current;
+      const lines = discountEnabled ? followTotal(current, billingTotalCents, billingSubtotalCents) : current;
+      const informed = lines.reduce((sum, line) => sum + (Math.round(Number(line.amount) * 100) || 0), 0);
+      const line = newPaymentLine(Math.max(0, total - informed), preferredAccountId(paymentAccounts, method), localDate(new Date()));
+      return [...lines, { ...line, method, amount: total > informed ? line.amount : "" }];
+    });
+  }
+
+  function toggleItem(key: string) {
+    const keys = billingItemKeys.includes(key) ? billingItemKeys.filter((value) => value !== key) : [...billingItemKeys, key];
+    const nextCents = selectedItems
+      .filter((item) => keys.includes(requestKey(item)) && Number(item.amount) > 0)
+      .reduce((sum, item) => sum + Math.round(Number(item.amount) * 100), 0);
+    setBillingItemKeys(keys);
+    setPaymentLines((current) => followTotal(current, billingTotalCents, nextCents));
+    setDiscountEnabled(false);
+  }
+
+  function removePaymentLine(id: string) {
+    setPaymentLines((current) => current.filter((line) => line.id !== id));
+    if (discountEnabled) setDiscountEnabled(false);
+  }
+
+  function toggleDiscount(enabled: boolean) {
+    if (enabled) {
+      const line = paymentLines.length === 1 ? paymentLines[0] : null;
+      if (!line || (line.method !== "PIX" && line.method !== "CASH") || Math.round(Number(line.amount) * 100) !== billingSubtotalCents) return;
+      setDiscountEnabled(true);
+      setPaymentLines((current) => current.map((item) => item.id === line.id ? { ...item, amount: ((billingSubtotalCents - Math.round(billingSubtotalCents * 0.05)) / 100).toFixed(2) } : item));
+      return;
+    }
+    const line = paymentLines.length === 1 ? paymentLines[0] : null;
+    const restoreGrossAmount = line && Math.round(Number(line.amount) * 100) === billingTotalCents;
+    setDiscountEnabled(false);
+    if (restoreGrossAmount) setPaymentLines((current) => current.map((item) => item.id === line!.id ? { ...item, amount: billingSubtotal.toFixed(2) } : item));
+  }
+
   async function confirmBilling() {
     if (!billableItems.length) return;
+    if (!paymentLinesValid) {
+      setError("Preencha valor, data e conta financeira para cada recebimento.");
+      return;
+    }
+    if (paymentsOverTotal) {
+      setError("A soma dos pagamentos não pode exceder o total da venda.");
+      return;
+    }
+    if (discountEnabled && (!discountEligible || paymentLines.length !== 1 || paymentsTotalCents !== billingTotalCents)) {
+      setError("O desconto de 5% exige pagamento integral em uma única linha via Pix ou dinheiro.");
+      return;
+    }
     setBillingSelected(true);
     setError("");
     try {
@@ -338,9 +465,14 @@ export function SecretaryDashboard() {
         method: "POST",
         body: JSON.stringify({
           items: billableItems.map(({ kind, id }) => ({ kind, id })),
-          paymentMethod,
+          payments: paymentLines.map((line) => ({
+            amount: Math.round(Number(line.amount) * 100) / 100,
+            accountId: Number(line.accountId),
+            paymentDate: line.paymentDate,
+            method: line.method,
+            installments: line.method === "CREDIT_CARD" ? line.installments : 1,
+          })),
           discountPercent: billingDiscount ? 5 : 0,
-          installments: paymentMethod === "CREDIT_CARD" ? installments : 1,
         }),
       });
       const billedKeys = new Set(billableItems.map(requestKey));
@@ -392,7 +524,7 @@ export function SecretaryDashboard() {
           <p className="eyebrow">GESTÃO CLÍNICA</p>
           <h1>Pacientes atendidas</h1>
           <p className="muted">
-            Solicitações dos atendimentos finalizados hoje pela equipe médica.
+            Cobranças e pagamentos dos atendimentos finalizados {dayLabel}.
           </p>
         </div>
         <div className="secretary-heading-actions">
@@ -430,7 +562,7 @@ export function SecretaryDashboard() {
         </div>
       </div>
 
-      {error && !appointmentDraft && (
+      {error && !appointmentDraft && !billingModalOpen && (
         <div className="error page-error" role="alert">
           {error}
         </div>
@@ -442,25 +574,45 @@ export function SecretaryDashboard() {
       )}
 
       <div
-        className="secretary-summary-grid"
-        aria-label="Resumo dos atendimentos"
+        className="secretary-summary-grid secretary-summary-finance"
+        aria-label="Resumo financeiro dos atendimentos"
       >
         <article className="secretary-summary-card">
-          <span>Pacientes atendidas hoje</span>
+          <span>Pacientes atendidas {dayLabel}</span>
           <strong>{patients.length}</strong>
-        </article>
-        <article className="secretary-summary-card">
-          <span>Solicitações</span>
-          <strong>{totalRequests}</strong>
+          <small>{totalRequests} solicitação(ões)</small>
         </article>
         <article className="secretary-summary-card secretary-summary-total">
-          <span>Total conhecido das solicitações</span>
-          <strong>{money(totalAmount)}</strong>
-          {unpricedCount > 0 && (
-            <small>{unpricedCount} solicitação(ões) sem preço vinculado</small>
-          )}
+          <span>A faturar</span>
+          <strong>{money(dayTotals.toBill)}</strong>
+          <small>
+            {dayTotals.pendingRequests} pendente(s)
+            {dayTotals.unpriced > 0 ? ` · ${dayTotals.unpriced} sem preço` : ""}
+          </small>
+        </article>
+        <article className="secretary-summary-card">
+          <span>Faturado</span>
+          <strong>{money(dayTotals.billed)}</strong>
+          <small>{dayTotals.sales} venda(s)</small>
+        </article>
+        <article className="secretary-summary-card">
+          <span>Recebido</span>
+          <strong className="is-paid">{money(dayTotals.paid)}</strong>
+        </article>
+        <article className="secretary-summary-card">
+          <span>Saldo em aberto</span>
+          <strong className="is-open">{money(dayTotals.open)}</strong>
         </article>
       </div>
+
+      {dayTotals.methods.length > 0 && (
+        <div className="secretary-methods" aria-label="Recebimentos por forma de pagamento">
+          Recebido por forma:
+          {dayTotals.methods.map(({ method, amount }) => (
+            <span key={method}>{paymentMethodLabel[method] || method}<strong>{money(amount)}</strong></span>
+          ))}
+        </div>
+      )}
 
       <div className="secretary-list-toolbar">
         <label className="secretary-search">
@@ -473,7 +625,13 @@ export function SecretaryDashboard() {
             aria-label="Buscar paciente pelo nome"
           />
         </label>
-        <span>{filteredPatients.length} paciente(s)</span>
+        <div className="secretary-filters" role="group" aria-label="Filtrar por situação financeira">
+          {([["TODAS", "Todas"], ["A_FATURAR", "A faturar"], ["EM_ABERTO", "Saldo em aberto"], ["QUITADAS", "Quitadas"]] as [FinanceFilter, string][]).map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={financeFilter === value} onClick={() => setFinanceFilter(value)}>
+              {label} ({patients.filter((patient) => matchesFinanceFilter(patient.visits, value)).length})
+            </button>
+          ))}
+        </div>
       </div>
 
       {loading ? (
@@ -482,37 +640,48 @@ export function SecretaryDashboard() {
         </div>
       ) : filteredPatients.length === 0 ? (
         <div className="secretary-state-card">
-          {search
-            ? "Nenhuma paciente encontrada para esta busca."
-            : "Ainda não há atendimentos finalizados hoje."}
+          {search || financeFilter !== "TODAS"
+            ? "Nenhuma paciente encontrada para esta busca ou filtro."
+            : `Não há atendimentos finalizados ${dayLabel}.`}
         </div>
       ) : (
         <div className="secretary-patient-list">
-          {filteredPatients.map((patient) => (
+          {filteredPatients.map((patient) => {
+            const totals = financeTotals(patient.visits);
+            const situation = patientSituation(totals);
+            return (
             <article className="secretary-patient-card" key={patient.id}>
               <header className="secretary-patient-header">
                 <div>
                   <span className="secretary-section-kicker">PACIENTE</span>
-                  <h2>{patient.fullName}</h2>
+                  <h2>
+                    {patient.fullName}
+                    <span className={`secretary-badge secretary-badge-${situation.tone}`}>{situation.label}</span>
+                  </h2>
                   <p>
                     Atendimento finalizado ·{" "}
                     {patient.visits[0]?.insurance?.name ||
                       "Convênio não informado"}
                   </p>
                 </div>
-                <div className="secretary-patient-total">
-                  <span>Total das solicitações</span>
-                  <strong>{money(patient.total)}</strong>
-                  {patient.unpriced > 0 && (
-                    <small>{patient.unpriced} sem preço vinculado</small>
-                  )}
+                <div className="secretary-patient-figures">
+                  <div><span>A faturar</span><strong>{money(totals.toBill)}</strong></div>
+                  <div className="is-paid"><span>Recebido</span><strong>{money(totals.paid)}</strong></div>
+                  <div className={totals.open > 0 ? "is-open" : ""}><span>Em aberto</span><strong>{money(totals.open)}</strong></div>
                 </div>
               </header>
 
               <div className="secretary-visits">
                 {patient.visits.map((visit) => (
                   <section className="secretary-visit" key={visit.id}>
-                    <div className="secretary-visit-heading"></div>
+                    <div className="secretary-visit-heading">
+                      <span>{String(visit.time || "").slice(0, 5)} · {visit.doctor?.fullName}</span>
+                      {visit.requests.some((item) => item.billingStatus === "A_FATURAR" && Number(item.amount) > 0) && (
+                        <button type="button" className="secretary-link" onClick={() => selectVisitPending(visit)}>
+                          Selecionar pendentes
+                        </button>
+                      )}
+                    </div>
                     {visit.requests.length === 0 ? (
                       <p className="secretary-empty-request">
                         Nenhuma solicitação registrada neste atendimento.
@@ -613,11 +782,13 @@ export function SecretaryDashboard() {
                         ))}
                       </div>
                     )}
+                    <VisitSales sales={visit.sales || []} onReceive={(sale) => { setScheduleSuccess(""); setReceiving({ sale, patient: patient.fullName }); }} />
                   </section>
                 ))}
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
       {selectedItems.length > 0 && (
@@ -643,24 +814,39 @@ export function SecretaryDashboard() {
 
       {billingModalOpen && (
         <BillingModal
+          patientName={billingVisit?.patient.fullName || ""}
+          visitLabel={billingVisit ? `${dateLabel(billingVisit.date)} às ${String(billingVisit.time || "").slice(0, 5)} · ${billingVisit.doctor?.fullName || ""}` : ""}
+          error={error}
+          accountsLoading={accountsLoading}
           billingItems={billingItems}
           billingItemKeys={billingItemKeys}
-          setBillingItemKeys={setBillingItemKeys}
+          toggleItem={toggleItem}
           billingSelected={billingSelected}
-          setError={setError}
-          paymentMethod={paymentMethod}
-          setPaymentMethod={setPaymentMethod}
-          discountAllowed={discountAllowed}
+          paymentLines={paymentLines}
+          paymentAccounts={paymentAccounts}
+          updatePaymentLine={updatePaymentLine}
+          addPaymentLine={addPaymentLine}
+          removePaymentLine={removePaymentLine}
           discountEnabled={discountEnabled}
-          setDiscountEnabled={setDiscountEnabled}
-          installments={installments}
-          setInstallments={setInstallments}
+          toggleDiscount={toggleDiscount}
+          discountEligible={discountEligible}
           billableItems={billableItems}
           billingSubtotal={billingSubtotal}
           billingDiscount={billingDiscount}
           billingTotal={billingTotal}
+          paymentsTotal={paymentsTotal}
+          paymentsOverTotal={paymentsOverTotal}
+          paymentLinesValid={paymentLinesValid}
           confirmBilling={confirmBilling}
-          close={() => setBillingModalOpen(false)}
+          close={() => { setError(""); setBillingModalOpen(false); }}
+        />
+      )}
+      {receiving && (
+        <ReceiveBalanceModal
+          sale={receiving.sale}
+          patient={receiving.patient}
+          close={() => setReceiving(null)}
+          onSaved={(message) => { setReceiving(null); void load().then(() => setScheduleSuccess(message)); }}
         />
       )}
       {billing && <BillingDetailsModal billing={billing} close={() => setBilling(null)} />}

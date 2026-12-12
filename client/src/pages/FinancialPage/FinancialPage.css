@@ -372,3 +372,29 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Painel financeiro */
+.finance-overview { display: grid; gap: 14px; margin-bottom: 24px; }
+.finance-highlights { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.finance-highlights article, .finance-card { padding: 18px; border: 1px solid var(--line); border-radius: 15px; background: #fff; }
+.finance-highlights article { display: flex; flex-direction: column; gap: 6px; }
+.finance-highlights small { color: var(--muted); font-size: 12px; font-weight: 600; }
+.finance-highlights strong { font-family: var(--font-display); font-size: 20px; }
+.finance-highlights span { color: var(--muted); font-size: 10px; }
+.finance-highlights .is-alert, .finance-bars .is-alert strong { color: #a33a3a; }
+.finance-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.finance-card h2 { margin: 0 0 14px; font-family: var(--font-display); font-size: 14px; }
+.finance-bars, .finance-overdue-list { display: grid; gap: 11px; margin: 0; padding: 0; list-style: none; }
+.finance-bars li > div { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 5px; font-size: 12px; }
+.finance-bars i { display: block; height: 6px; overflow: hidden; border-radius: 9px; background: #f2eced; }
+.finance-bars b { display: block; height: 100%; background: var(--brand); }
+.finance-bars .is-alert b { background: #b8504f; }
+.finance-overdue-list li { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.finance-overdue-list li > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.finance-overdue-list li > div:last-child { align-items: flex-end; }
+.finance-overdue-list small { color: var(--muted); font-size: 11px; }
+.finance-overdue-list .financial-overdue, .financial-overdue { display: block; color: #a33a3a; font-size: 11px; font-weight: 700; }
+.financial-history-modal { width: min(620px, calc(100vw - 32px)); max-height: 90vh; overflow: auto; }
+.financial-history-modal > ul, .financial-history-modal > form, .financial-history-modal > .error { margin: 16px 22px; }
+@media (max-width: 900px) { .finance-highlights { grid-template-columns: 1fr 1fr; } .finance-grid { grid-template-columns: 1fr; } }
+@media (max-width: 480px) { .finance-highlights { grid-template-columns: 1fr; } }
