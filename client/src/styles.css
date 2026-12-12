@@ -113,18 +113,6 @@ textarea:focus-visible {
   background: #eedfe3;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
 .login-card label,
 .form-card label,
 .modal label {
@@ -170,23 +158,6 @@ textarea:focus-visible {
   margin: 10px 0;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 .nav-item.active {
   background: #f3e4e8;
   color: var(--brand-dark);
@@ -196,26 +167,16 @@ textarea:focus-visible {
   color: var(--brand);
 }
 
-
-
-
-
-
 .content {
   flex: 1;
   min-width: 0;
 }
-
-
-
 
 .date {
   font-size: 11px;
   color: #a28f95;
   margin-right: 12px;
 }
-
-
 
 .icon-button {
   background: transparent;
@@ -232,7 +193,7 @@ textarea:focus-visible {
 
 .main {
   padding: 42px 50px;
-  max-width: 1480px;
+  /* max-width: 1480px; */
   margin: auto;
 }
 .page-heading {
@@ -251,33 +212,6 @@ textarea:focus-visible {
 .page-heading .eyebrow {
   margin-bottom: 10px;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 .table-card,
 .form-card {
@@ -324,17 +258,6 @@ td {
   color: #55494e;
 }
 
-
-
-
-
-
-
-
-
-
-
-
 @keyframes reports-spin {
   to {
     transform: rotate(360deg);
@@ -346,9 +269,6 @@ tr:hover td {
 tr:last-child td {
   border-bottom: 0;
 }
-
-
-
 
 .status {
   font-size: 10px;
@@ -533,7 +453,6 @@ tr:last-child td {
   font-size: 12px;
 }
 
-
 .modal-footer {
   padding: 18px 25px;
   display: flex;
@@ -545,8 +464,6 @@ tr:last-child td {
   margin-top: -15px;
   margin-bottom: 17px;
 }
-
-
 
 .agenda-legend {
   display: flex;
@@ -567,13 +484,6 @@ tr:last-child td {
   background: #fff0f2;
 }
 
-
-
-
-
-
-
-
 .appointment-chip.confirmado {
   border-color: #8664a2;
   background: #f0ebf5;
@@ -586,9 +496,6 @@ tr:last-child td {
   border-color: #c65362;
   background: #fff0f2;
 }
-
-
-
 
 .appointment-modal {
   width: min(700px, 100%);
@@ -933,18 +840,6 @@ tr:last-child td {
 
 /* Agenda navigation and full-width schedule grid */
 
-
-
-
-
-
-
-
-
-
-
-
-
 .modal {
   width: min(900px, calc(100vw - 40px));
   max-height: 90vh;
@@ -1012,7 +907,6 @@ tr:last-child td {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-
 
 .modal-identification-code {
   display: inline-flex;
